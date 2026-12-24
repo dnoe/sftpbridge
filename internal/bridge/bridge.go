@@ -4,21 +4,18 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net"
 	"net/http"
 	"os"
-	"path"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 )
@@ -29,6 +26,163 @@ type PollSummary struct {
 	Uploaded int
 	Skipped  int
 	Errors   int
+	Pruned   int
+}
+
+func preferredKEX() []string {
+	return []string{
+		ssh.KeyExchangeMLKEM768X25519,
+		ssh.KeyExchangeCurve25519,
+		ssh.KeyExchangeECDHP256,
+		ssh.KeyExchangeECDHP384,
+		ssh.KeyExchangeECDHP521,
+	}
+}
+
+func preferredCiphers() []string {
+	return []string{
+		ssh.CipherAES128GCM,
+		ssh.CipherAES256GCM,
+		ssh.CipherChaCha20Poly1305,
+		ssh.CipherAES128CTR,
+		ssh.CipherAES256CTR,
+	}
+}
+
+func preferredMACs() []string {
+	return []string{
+		"hmac-sha2-256-etm@openssh.com",
+		"hmac-sha2-512-etm@openssh.com",
+		"hmac-sha2-256",
+		"hmac-sha2-512",
+	}
+}
+
+func defaultHostKeyAlgos(allowLegacySHA1RSA bool) []string {
+	algos := []string{
+		ssh.KeyAlgoED25519,
+		ssh.KeyAlgoECDSA256,
+		ssh.KeyAlgoECDSA384,
+		ssh.KeyAlgoECDSA521,
+		ssh.KeyAlgoRSASHA256,
+		ssh.KeyAlgoRSASHA512,
+	}
+	if allowLegacySHA1RSA {
+		algos = append(algos, ssh.KeyAlgoRSA)
+	}
+	return algos
+}
+
+func orderedHostKeyAlgos(knownHostsPath, host string, port int, allowLegacySHA1RSA bool) []string {
+	base := defaultHostKeyAlgos(allowLegacySHA1RSA)
+	pinned := detectPinnedKeyAlgos(knownHostsPath, host, port, allowLegacySHA1RSA)
+	if len(pinned) == 0 {
+		return base
+	}
+	seen := make(map[string]struct{}, len(base))
+	out := make([]string, 0, len(base))
+	for _, a := range pinned {
+		if _, ok := seen[a]; !ok {
+			seen[a] = struct{}{}
+			out = append(out, a)
+		}
+	}
+	for _, a := range base {
+		if _, ok := seen[a]; !ok {
+			seen[a] = struct{}{}
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func detectPinnedKeyAlgos(knownHostsPath, host string, port int, allowLegacySHA1RSA bool) []string {
+	f, err := os.Open(knownHostsPath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 4<<20 {
+		return nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, (4<<20)+1))
+	if err != nil || len(raw) > 4<<20 {
+		return nil
+	}
+
+	addrNoPort := NormalizeHost(host)
+	addrWithPort := net.JoinHostPort(addrNoPort, strconv.Itoa(port))
+	targets := []string{addrNoPort, addrWithPort}
+
+	var matched []string
+	rest := raw
+	for len(rest) > 0 {
+		_, hosts, pubKey, _, next, err := ssh.ParseKnownHosts(rest)
+		if err != nil {
+			break
+		}
+		rest = next
+		hit := false
+		for _, h := range hosts {
+			norm := strings.ToLower(strings.TrimSpace(h))
+			for _, t := range targets {
+				if norm == t || norm == "["+t+"]" {
+					hit = true
+					break
+				}
+			}
+			if hit {
+				break
+			}
+		}
+		if !hit || pubKey == nil {
+			continue
+		}
+		switch pubKey.Type() {
+		case ssh.KeyAlgoRSA:
+			matched = append(matched, ssh.KeyAlgoRSASHA256, ssh.KeyAlgoRSASHA512)
+			if allowLegacySHA1RSA {
+				matched = append(matched, ssh.KeyAlgoRSA)
+			}
+		case ssh.KeyAlgoED25519, ssh.KeyAlgoECDSA256, ssh.KeyAlgoECDSA384, ssh.KeyAlgoECDSA521:
+			matched = append(matched, pubKey.Type())
+		}
+	}
+	return matched
+}
+
+func rejectRedirect(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func buildHardenedHTTPClient(provided *http.Client) *http.Client {
+	if provided != nil {
+		// Clone shallowly so we never mutate caller state, and always fail closed on redirects.
+		c := *provided
+		c.CheckRedirect = rejectRedirect
+		return &c
+	}
+	tr := &http.Transport{
+		Proxy: nil,
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		},
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 25 * time.Second,
+		IdleConnTimeout:       60 * time.Second,
+		MaxIdleConns:          10,
+		MaxIdleConnsPerHost:   4,
+	}
+	return &http.Client{
+		Transport:     tr,
+		Timeout:       30 * time.Second,
+		CheckRedirect: rejectRedirect,
+	}
 }
 
 // RunOnce executes a single SFTP directory scan, watermark check, and HTTPS POST forwarding cycle.
@@ -39,11 +193,16 @@ func RunOnce(ctx context.Context, cfg Config, httpClient *http.Client, nowFn fun
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 30 * time.Second}
-	}
+	clientHTTP := buildHardenedHTTPClient(httpClient)
 
-	wm, err := LoadWatermarks(cfg.WatermarkFile)
+	// Acquire exclusive non-blocking flock and verify directory writability BEFORE any SFTP dial or HTTPS POST.
+	resolvedWM, unlock, err := AcquireWatermarkLock(cfg.WatermarkFile)
+	if err != nil {
+		return PollSummary{}, err
+	}
+	defer unlock()
+
+	wm, err := LoadWatermarks(resolvedWM)
 	if err != nil {
 		return PollSummary{}, err
 	}
@@ -59,93 +218,117 @@ func RunOnce(ctx context.Context, cfg Config, httpClient *http.Client, nowFn fun
 	}
 
 	sshCfg := &ssh.ClientConfig{
-		User:            cfg.Username,
-		Auth:            auths,
-		HostKeyCallback: hostKeyCB,
-		Timeout:         15 * time.Second,
+		User:              cfg.Username,
+		Auth:              auths,
+		HostKeyCallback:   hostKeyCB,
+		HostKeyAlgorithms: orderedHostKeyAlgos(cfg.KnownHostsPath, cfg.Host, cfg.Port, cfg.AllowLegacySHA1RSA),
+		Timeout:           SSHHandshakeTimeout,
 	}
-	if !cfg.AllowLegacySHA1RSA {
-		sshCfg.HostKeyAlgorithms = []string{
-			ssh.KeyAlgoED25519,
-			ssh.KeyAlgoECDSA256,
-			ssh.KeyAlgoECDSA384,
-			ssh.KeyAlgoECDSA521,
-			ssh.KeyAlgoRSASHA256,
-			ssh.KeyAlgoRSASHA512,
-		}
-	}
+	sshCfg.SetDefaults()
+	sshCfg.Ciphers = preferredCiphers()
+	sshCfg.KeyExchanges = preferredKEX()
+	sshCfg.MACs = preferredMACs()
+	sshCfg.Config.Ciphers = preferredCiphers()
+	sshCfg.Config.KeyExchanges = preferredKEX()
+	sshCfg.Config.MACs = preferredMACs()
 
 	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
+	dialCtx, dialCancel := context.WithTimeout(ctx, TCPDialTimeout)
 	var d net.Dialer
-	d.Timeout = 15 * time.Second
-	conn, err := d.DialContext(ctx, "tcp", addr)
+	d.Timeout = TCPDialTimeout
+	conn, err := d.DialContext(dialCtx, "tcp", addr)
+	dialCancel()
 	if err != nil {
 		return PollSummary{}, fmt.Errorf("dial sftp %s: %w", addr, err)
 	}
+
+	// Ensure context cancellation / SIGTERM immediately unblocks stalled SSH/SFTP calls.
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-stopWatch:
+		}
+	}()
+	defer func() {
+		close(stopWatch)
+		<-watchDone
+	}()
+
+	hsCtx, hsCancel := context.WithTimeout(ctx, SSHHandshakeTimeout)
+	if dl, ok := hsCtx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
 	sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, sshCfg)
+	hsCancel()
 	if err != nil {
 		_ = conn.Close()
 		return PollSummary{}, fmt.Errorf("ssh handshake %s: %w", addr, err)
 	}
-	client := ssh.NewClient(sshConn, chans, reqs)
-	defer client.Close()
+	_ = conn.SetDeadline(time.Time{})
 
-	sftpClient, err := sftp.NewClient(client)
-	if err != nil {
-		return PollSummary{}, fmt.Errorf("open sftp subsystem: %w", err)
-	}
-	defer sftpClient.Close()
+	// Reject all server-opened channels and discard global requests.
+	safeChans := make(chan ssh.NewChannel)
+	close(safeChans)
+	go func() {
+		for ch := range chans {
+			_ = ch.Reject(ssh.Prohibited, "server-opened channels are disabled")
+		}
+	}()
+	sshClient := ssh.NewClient(sshConn, safeChans, reqs)
 
-	entries, err := sftpClient.ReadDir(cfg.RemoteDir)
+	ch, inReqs, err := sshClient.OpenChannel("session", nil)
 	if err != nil {
-		return PollSummary{}, fmt.Errorf("readdir %s: %w", cfg.RemoteDir, err)
+		_ = sshClient.Close()
+		_ = conn.Close()
+		return PollSummary{}, fmt.Errorf("open ssh session channel: %w", err)
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Name() < entries[j].Name()
-	})
-	if len(entries) > cfg.MaxFilesPerPoll {
-		entries = entries[:cfg.MaxFilesPerPoll]
+	go ssh.DiscardRequests(inReqs)
+
+	ok, err := ch.SendRequest("subsystem", true, ssh.Marshal(&struct{ Name string }{"sftp"}))
+	if err != nil || !ok {
+		_ = ch.Close()
+		_ = sshClient.Close()
+		_ = conn.Close()
+		return PollSummary{}, fmt.Errorf("open sftp subsystem: ok=%v err=%v", ok, err)
+	}
+
+	sess := &sftpSession{
+		sshClient: sshClient,
+		conn:      conn,
+		rw:        ch,
+		nextReqID: 1,
+	}
+	defer sess.Close()
+
+	if err := sess.initSFTP(ctx); err != nil {
+		return PollSummary{}, fmt.Errorf("init sftp: %w", err)
 	}
 
 	now := nowFn().UTC()
-	var sum PollSummary
-	sum.Listed = len(entries)
+	listRes, err := sess.streamListCandidates(ctx, cfg, now, wm)
+	if err != nil {
+		return PollSummary{Listed: listRes.listed, Skipped: listRes.skipped}, fmt.Errorf("readdir %s: %w", cfg.RemoteDir, err)
+	}
 
-	for _, ent := range entries {
+	sum := PollSummary{
+		Listed:  listRes.listed,
+		Skipped: listRes.skipped,
+	}
+
+	for _, cand := range listRes.candidates {
 		if ctx.Err() != nil {
 			return sum, ctx.Err()
 		}
-		if ent.IsDir() || !ent.Mode().IsRegular() || (ent.Mode()&fs.ModeSymlink != 0) {
-			sum.Skipped++
-			continue
-		}
-		name := ent.Name()
-		if err := SanitizeSingleSegmentFilename(name); err != nil {
-			sum.Skipped++
-			continue
-		}
-		matched, mErr := path.Match(cfg.FileGlob, name)
-		if mErr != nil || !matched {
-			sum.Skipped++
-			continue
-		}
-		if cfg.MinFileAge > 0 && now.Sub(ent.ModTime().UTC()) < cfg.MinFileAge {
-			sum.Skipped++
-			continue
-		}
-		if ent.Size() < 0 || ent.Size() > cfg.MaxFileBytes {
-			sum.Skipped++
-			continue
-		}
 
-		remotePath := path.Join(cfg.RemoteDir, name)
-		modUnix := ent.ModTime().UTC().Unix()
-		if wm.Matches(remotePath, ent.Size(), modUnix) {
+		payload, mtimeUnix, alreadyDone, readErr := sess.readFileBounded(ctx, cand, cfg.MaxFileBytes, wm)
+		if alreadyDone {
 			sum.Skipped++
 			continue
 		}
-
-		payload, readErr := readBoundedSFTPFile(sftpClient, remotePath, cfg.MaxFileBytes)
 		if readErr != nil {
 			sum.Errors++
 			continue
@@ -153,17 +336,30 @@ func RunOnce(ctx context.Context, cfg Config, httpClient *http.Client, nowFn fun
 		digest := sha256.Sum256(payload)
 		shaHex := hex.EncodeToString(digest[:])
 
-		if err := postFileOverHTTPS(ctx, httpClient, cfg, name, remotePath, shaHex, payload); err != nil {
+		if err := postFileOverHTTPS(ctx, clientHTTP, cfg, cand.filename, cand.remotePath, shaHex, payload); err != nil {
 			sum.Errors++
 			continue
 		}
-		if err := wm.RecordAndSave(remotePath, int64(len(payload)), modUnix, shaHex, nowFn()); err != nil {
+		if err := wm.RecordAndSave(cand.remotePath, int64(len(payload)), mtimeUnix, shaHex, nowFn()); err != nil {
 			return sum, err
 		}
 		if cfg.DeleteAfterPull {
-			_ = sftpClient.Remove(remotePath)
+			if rmErr := sess.remove(ctx, cand.remotePath); rmErr != nil {
+				sum.Errors++
+				fmt.Fprintf(os.Stderr, "sftpbridge: uploaded %s but remote remove failed: %v\n", cand.remotePath, rmErr)
+			}
 		}
 		sum.Uploaded++
+	}
+
+	// Only prune stale watermark entries after a complete, non-truncated directory listing.
+	if !listRes.truncated {
+		if pruned := wm.Prune(listRes.seenPaths, DefaultWatermarkMaxAge, nowFn()); pruned > 0 {
+			if err := wm.Save(); err != nil {
+				return sum, err
+			}
+			sum.Pruned = pruned
+		}
 	}
 	return sum, nil
 }
@@ -171,14 +367,38 @@ func RunOnce(ctx context.Context, cfg Config, httpClient *http.Client, nowFn fun
 func buildAuthMethods(cfg Config) ([]ssh.AuthMethod, error) {
 	var methods []ssh.AuthMethod
 	if cfg.KeyFile != "" {
-		raw, err := os.ReadFile(cfg.KeyFile)
+		raw, err := ReadBoundedRegularFile(cfg.KeyFile, MaxSecretFileBytes)
 		if err != nil {
 			return nil, fmt.Errorf("read ssh key %s: %w", cfg.KeyFile, err)
 		}
 		defer clear(raw)
-		signer, err := ssh.ParsePrivateKey(raw)
+
+		var signer ssh.Signer
+		if cfg.KeyPassphrase != "" {
+			passBytes := []byte(cfg.KeyPassphrase)
+			defer clear(passBytes)
+			signer, err = ssh.ParsePrivateKeyWithPassphrase(raw, passBytes)
+		} else {
+			signer, err = ssh.ParsePrivateKey(raw)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("parse ssh key %s: %w", cfg.KeyFile, err)
+		}
+
+		// Prevent SHA-1 ssh-rsa client userauth downgrade unless explicitly allowed.
+		if !cfg.AllowLegacySHA1RSA && signer.PublicKey().Type() == ssh.KeyAlgoRSA {
+			if algSigner, ok := signer.(ssh.AlgorithmSigner); ok {
+				wrapped, werr := ssh.NewSignerWithAlgorithms(algSigner, []string{
+					ssh.KeyAlgoRSASHA256,
+					ssh.KeyAlgoRSASHA512,
+				})
+				if werr != nil {
+					return nil, fmt.Errorf("restrict RSA key %s to SHA-2: %w", cfg.KeyFile, werr)
+				}
+				signer = wrapped
+			} else {
+				return nil, fmt.Errorf("RSA key %s does not support AlgorithmSigner", cfg.KeyFile)
+			}
 		}
 		methods = append(methods, ssh.PublicKeys(signer))
 	}
@@ -190,22 +410,6 @@ func buildAuthMethods(cfg Config) ([]ssh.AuthMethod, error) {
 		return nil, errors.New("no ssh authentication method configured")
 	}
 	return methods, nil
-}
-
-func readBoundedSFTPFile(c *sftp.Client, remotePath string, maxBytes int64) ([]byte, error) {
-	f, err := c.Open(remotePath)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, ErrFileTooLarge
-	}
-	return data, nil
 }
 
 func postFileOverHTTPS(ctx context.Context, client *http.Client, cfg Config, filename, remotePath, shaHex string, payload []byte) error {
@@ -226,6 +430,9 @@ func postFileOverHTTPS(ctx context.Context, client *http.Client, cfg Config, fil
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return fmt.Errorf("%w: HTTP %d", ErrRedirectBlocked, resp.StatusCode)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("destination returned HTTP %d", resp.StatusCode)
 	}

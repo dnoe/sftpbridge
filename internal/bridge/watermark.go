@@ -6,8 +6,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 )
+
+// DefaultWatermarkMaxAge bounds how long unseen/deleted watermark entries are retained.
+const DefaultWatermarkMaxAge = 90 * 24 * time.Hour
 
 // WatermarkEntry tracks one uploaded remote file so restarts do not re-bill or re-ingest.
 type WatermarkEntry struct {
@@ -21,6 +25,86 @@ type WatermarkEntry struct {
 type WatermarkStore struct {
 	path    string
 	Entries map[string]WatermarkEntry `json:"entries"`
+}
+
+// ResolveWatermarkPath resolves symlinks on the watermark file or its parent directory so
+// atomic renames never clobber a symlink target.
+func ResolveWatermarkPath(filePath string) (string, error) {
+	abs, err := filepath.Abs(filePath)
+	if err != nil {
+		return "", fmt.Errorf("resolve watermark path: %w", err)
+	}
+	dir := filepath.Dir(abs)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("create watermark dir %s: %w", dir, err)
+	}
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", fmt.Errorf("resolve watermark dir %s: %w", dir, err)
+	}
+	candidate := filepath.Join(realDir, filepath.Base(abs))
+	linfo, err := os.Lstat(candidate)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return candidate, nil
+		}
+		return "", fmt.Errorf("stat watermark path %s: %w", candidate, err)
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		resolved, rerr := filepath.EvalSymlinks(candidate)
+		if rerr != nil {
+			return "", fmt.Errorf("resolve watermark symlink %s: %w", candidate, rerr)
+		}
+		info, serr := os.Stat(resolved)
+		if serr != nil {
+			return "", fmt.Errorf("stat resolved watermark %s: %w", resolved, serr)
+		}
+		if info.IsDir() {
+			return "", fmt.Errorf("watermark path %s points to a directory", resolved)
+		}
+		return resolved, nil
+	}
+	if linfo.IsDir() {
+		return "", fmt.Errorf("watermark path %s is a directory", candidate)
+	}
+	return candidate, nil
+}
+
+// AcquireWatermarkLock resolves the watermark path, verifies directory writability, and
+// acquires an exclusive non-blocking flock on <resolved>.lock before any SFTP/HTTPS activity.
+func AcquireWatermarkLock(filePath string) (string, func(), error) {
+	resolved, err := ResolveWatermarkPath(filePath)
+	if err != nil {
+		return "", nil, err
+	}
+	dir := filepath.Dir(resolved)
+
+	// Verify directory writability up front so we never download/POST and fail Save() afterwards.
+	probe, err := os.CreateTemp(dir, ".sftpbridge-probe-*")
+	if err != nil {
+		return "", nil, fmt.Errorf("watermark dir %s is not writable: %w", dir, err)
+	}
+	probeName := probe.Name()
+	_ = probe.Close()
+	_ = os.Remove(probeName)
+
+	lockPath := resolved + ".lock"
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return "", nil, fmt.Errorf("open watermark lock %s: %w", lockPath, err)
+	}
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = lockFile.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return "", nil, fmt.Errorf("%w: %s", ErrWatermarkLocked, lockPath)
+		}
+		return "", nil, fmt.Errorf("lock watermark %s: %w", lockPath, err)
+	}
+	unlock := func() {
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+		_ = lockFile.Close()
+	}
+	return resolved, unlock, nil
 }
 
 // LoadWatermarks reads the watermark file if present, or initializes an empty store.
@@ -63,6 +147,33 @@ func (w *WatermarkStore) Matches(remotePath string, size, modTimeUnix int64) boo
 	return e.Size == size && e.ModTimeUnix == modTimeUnix && e.SHA256 != ""
 }
 
+// Prune removes entries absent from seen whose UploadedAt timestamp is older than maxAge.
+// Callers must only invoke Prune after a complete, non-truncated directory listing.
+func (w *WatermarkStore) Prune(seen map[string]struct{}, maxAge time.Duration, now time.Time) int {
+	if w == nil || maxAge <= 0 {
+		return 0
+	}
+	cutoff := now.UTC().Add(-maxAge)
+	pruned := 0
+	for p, e := range w.Entries {
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		if e.UploadedAt == "" {
+			continue
+		}
+		ts, err := time.Parse(time.RFC3339, e.UploadedAt)
+		if err != nil {
+			continue
+		}
+		if ts.Before(cutoff) {
+			delete(w.Entries, p)
+			pruned++
+		}
+	}
+	return pruned
+}
+
 // RecordAndSave records a successful upload and atomically persists with 0600 via temp-file + fsync + rename.
 func (w *WatermarkStore) RecordAndSave(remotePath string, size, modTimeUnix int64, shaHex string, now time.Time) error {
 	if w == nil {
@@ -77,15 +188,15 @@ func (w *WatermarkStore) RecordAndSave(remotePath string, size, modTimeUnix int6
 	return w.Save()
 }
 
-// Save writes the watermark JSON with mode 0600 atomically using temp-file + fsync + rename.
+// Save writes compact watermark JSON with mode 0600 atomically using temp-file + fsync + rename.
 func (w *WatermarkStore) Save() error {
 	dir := filepath.Dir(w.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create watermark dir: %w", err)
 	}
-	payload, err := json.MarshalIndent(struct {
+	payload, err := json.Marshal(struct {
 		Entries map[string]WatermarkEntry `json:"entries"`
-	}{Entries: w.Entries}, "", "  ")
+	}{Entries: w.Entries})
 	if err != nil {
 		return err
 	}

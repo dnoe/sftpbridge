@@ -52,8 +52,14 @@ func main() {
 		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
 		os.Exit(2)
 	}
+	keyPassphrase, err := bridge.ReadSecretFromEnvOrFile("SFTPBRIDGE_KEY_PASSPHRASE", "SFTPBRIDGE_KEY_PASSPHRASE_FILE")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
+		os.Exit(2)
+	}
 	cfg.APIKey = apiKey
 	cfg.Password = password
+	cfg.KeyPassphrase = keyPassphrase
 
 	if err := cfg.Validate(); err != nil {
 		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
