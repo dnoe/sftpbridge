@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
 	"time"
 )
 
@@ -93,15 +92,12 @@ func AcquireWatermarkLock(filePath string) (string, func(), error) {
 	if err != nil {
 		return "", nil, fmt.Errorf("open watermark lock %s: %w", lockPath, err)
 	}
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := lockFileExclusiveNonBlock(lockFile, lockPath); err != nil {
 		_ = lockFile.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			return "", nil, fmt.Errorf("%w: %s", ErrWatermarkLocked, lockPath)
-		}
-		return "", nil, fmt.Errorf("lock watermark %s: %w", lockPath, err)
+		return "", nil, err
 	}
 	unlock := func() {
-		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+		unlockFile(lockFile)
 		_ = lockFile.Close()
 	}
 	return resolved, unlock, nil
