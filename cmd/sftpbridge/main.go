@@ -12,6 +12,8 @@ import (
 	"github.com/dnoe/sftpbridge/internal/bridge"
 )
 
+var version = "dev"
+
 func main() {
 	if err := bridge.ValidateForbiddenArgs(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "security error: %v\n", err)
@@ -21,6 +23,7 @@ func main() {
 	var cfg bridge.Config
 	var once bool
 	var daemon bool
+	var showVersion bool
 
 	flag.StringVar(&cfg.Host, "host", "", "Remote SFTP server hostname or IP")
 	flag.IntVar(&cfg.Port, "port", bridge.DefaultPort, "Remote SFTP server TCP port")
@@ -38,9 +41,32 @@ func main() {
 	flag.BoolVar(&cfg.DeleteAfterPull, "delete-after-pull", false, "Remove remote file after confirmed 2xx HTTPS delivery")
 	flag.BoolVar(&cfg.AllowHTTPLocalhost, "allow-http-localhost", false, "Allow plain HTTP only for loopback test targets")
 	flag.BoolVar(&cfg.AllowLegacySHA1RSA, "allow-legacy-sha1-rsa", false, "Allow legacy ssh-rsa SHA-1 SSH algorithms when required by old servers")
-	flag.BoolVar(&once, "once", true, "Run one poll pass and exit")
+	flag.BoolVar(&once, "once", false, "Run one poll pass and exit (default when --daemon is not set)")
 	flag.BoolVar(&daemon, "daemon", false, "Run continuous poll loop on --interval")
+	flag.BoolVar(&showVersion, "version", false, "Print version and exit")
 	flag.Parse()
+
+	if showVersion {
+		fmt.Printf("sftpbridge %s\n", version)
+		return
+	}
+	if flag.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "config error: unexpected positional arguments: %v\n", flag.Args())
+		os.Exit(2)
+	}
+	var onceSet, daemonSet bool
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "once":
+			onceSet = true
+		case "daemon":
+			daemonSet = true
+		}
+	})
+	if onceSet && daemonSet {
+		fmt.Fprintf(os.Stderr, "config error: --once and --daemon are mutually exclusive\n")
+		os.Exit(2)
+	}
 
 	apiKey, err := bridge.ReadSecretFromEnvOrFile("SFTPBRIDGE_API_KEY", "SFTPBRIDGE_API_KEY_FILE")
 	if err != nil {
@@ -83,7 +109,7 @@ func main() {
 		return nil
 	}
 
-	if !daemon || (!daemon && once) {
+	if !daemon {
 		if err := runPass(); err != nil {
 			fmt.Fprintf(os.Stderr, "poll error: %v\n", err)
 			os.Exit(1)

@@ -152,6 +152,85 @@ func detectPinnedKeyAlgos(knownHostsPath, host string, port int, allowLegacySHA1
 	return matched
 }
 
+const (
+	maxDrainBytes = 2 << 20
+	maxRetryAfter = 30 * time.Second
+)
+
+type httpStatusError struct {
+	statusCode int
+	retryAfter time.Duration
+	sentinel   error
+}
+
+func (e *httpStatusError) Error() string {
+	if e.retryAfter > 0 {
+		return fmt.Sprintf("destination returned HTTP %d (retry-after %s)", e.statusCode, e.retryAfter)
+	}
+	return fmt.Sprintf("destination returned HTTP %d", e.statusCode)
+}
+
+func (e *httpStatusError) Unwrap() error {
+	return e.sentinel
+}
+
+func parseRetryAfter(val string, now time.Time) time.Duration {
+	s := strings.TrimSpace(val)
+	if s == "" {
+		return 0
+	}
+	if secs, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		d := time.Duration(secs) * time.Second
+		if d > maxRetryAfter {
+			return maxRetryAfter
+		}
+		return d
+	}
+	if t, err := http.ParseTime(s); err == nil {
+		d := t.Sub(now)
+		if d <= 0 {
+			return 0
+		}
+		if d > maxRetryAfter {
+			return maxRetryAfter
+		}
+		return d
+	}
+	return 0
+}
+
+// asciiHeaderValue preserves pure printable ASCII header values verbatim and percent-encodes
+// non-ASCII UTF-8 octets (escaping '%' only when encoding occurs) for RFC 9110 portability.
+func asciiHeaderValue(s string) string {
+	needsEncode := false
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			needsEncode = true
+			break
+		}
+	}
+	if !needsEncode {
+		return s
+	}
+	const hexDigits = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x20 && c <= 0x7e && c != '%' {
+			b.WriteByte(c)
+			continue
+		}
+		b.WriteByte('%')
+		b.WriteByte(hexDigits[c>>4])
+		b.WriteByte(hexDigits[c&0x0f])
+	}
+	return b.String()
+}
+
 func rejectRedirect(_ *http.Request, _ []*http.Request) error {
 	return http.ErrUseLastResponse
 }
@@ -331,13 +410,33 @@ func RunOnce(ctx context.Context, cfg Config, httpClient *http.Client, nowFn fun
 		}
 		if readErr != nil {
 			sum.Errors++
+			fmt.Fprintf(os.Stderr, "sftpbridge: read_error file=%q err=%v\n", cand.filename, readErr)
 			continue
 		}
 		digest := sha256.Sum256(payload)
 		shaHex := hex.EncodeToString(digest[:])
 
-		if err := postFileOverHTTPS(ctx, clientHTTP, cfg, cand.filename, cand.remotePath, shaHex, payload); err != nil {
+		postErr := postFileOverHTTPS(ctx, clientHTTP, cfg, cand.filename, cand.remotePath, shaHex, payload)
+		if errors.Is(postErr, ErrRateLimited) {
+			var hErr *httpStatusError
+			if errors.As(postErr, &hErr) && hErr.retryAfter > 0 {
+				fmt.Fprintf(os.Stderr, "sftpbridge: rate_limited file=%q status=429 retry_after=%s\n", cand.filename, hErr.retryAfter)
+				timer := time.NewTimer(hErr.retryAfter)
+				select {
+				case <-timer.C:
+					postErr = postFileOverHTTPS(ctx, clientHTTP, cfg, cand.filename, cand.remotePath, shaHex, payload)
+				case <-ctx.Done():
+					timer.Stop()
+					return sum, ctx.Err()
+				}
+			}
+		}
+		if postErr != nil {
 			sum.Errors++
+			fmt.Fprintf(os.Stderr, "sftpbridge: upload_error file=%q err=%v\n", cand.filename, postErr)
+			if errors.Is(postErr, ErrAuthRejected) || errors.Is(postErr, ErrRateLimited) {
+				return sum, postErr
+			}
 			continue
 		}
 		if err := wm.RecordAndSave(cand.remotePath, int64(len(payload)), mtimeUnix, shaHex, nowFn()); err != nil {
@@ -418,8 +517,9 @@ func postFileOverHTTPS(ctx context.Context, client *http.Client, cfg Config, fil
 		return err
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set("X-SFTP-Filename", filename)
-	req.Header.Set("X-SFTP-Remote-Path", remotePath)
+	req.Header.Set("Idempotency-Key", shaHex)
+	req.Header.Set("X-SFTP-Filename", asciiHeaderValue(filename))
+	req.Header.Set("X-SFTP-Remote-Path", asciiHeaderValue(remotePath))
 	req.Header.Set("X-SFTP-SHA256", shaHex)
 	if strings.TrimSpace(cfg.APIKey) != "" {
 		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(cfg.APIKey))
@@ -429,12 +529,22 @@ func postFileOverHTTPS(ctx context.Context, client *http.Client, cfg Config, fil
 		return err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return fmt.Errorf("%w: HTTP %d", ErrRedirectBlocked, resp.StatusCode)
 	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusPaymentRequired || resp.StatusCode == http.StatusForbidden {
+		return &httpStatusError{statusCode: resp.StatusCode, sentinel: ErrAuthRejected}
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return &httpStatusError{
+			statusCode: resp.StatusCode,
+			retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+			sentinel:   ErrRateLimited,
+		}
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("destination returned HTTP %d", resp.StatusCode)
+		return &httpStatusError{statusCode: resp.StatusCode}
 	}
 	return nil
 }

@@ -1,0 +1,7 @@
+.git
+.github
+*.md
+LICENSE
+*.tmp
+*_test.go
+dist/

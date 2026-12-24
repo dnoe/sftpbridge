@@ -455,3 +455,71 @@ func TestNormalizeHostAndSecretFileBounds(t *testing.T) {
 		t.Fatalf("expected ErrForbiddenCLIFlag for --key-passphrase, got %v", err)
 	}
 }
+
+func TestASCIIHeaderValueAndExpandedBidiControls(t *testing.T) {
+	if got := asciiHeaderValue("statement-1.bai2"); got != "statement-1.bai2" {
+		t.Fatalf("pure ASCII modified: %q", got)
+	}
+	if got := asciiHeaderValue("/out/rechnung-märz.xml"); got != "/out/rechnung-m%C3%A4rz.xml" {
+		t.Fatalf("unexpected encoded UTF-8 header: %q", got)
+	}
+	for _, bad := range []string{
+		"bad\u061cfile.xml",
+		"bad\u0085file.xml",
+		"bad\u2028file.xml",
+		"bad\u2029file.xml",
+	} {
+		if err := SanitizeSingleSegmentFilename(bad); err == nil {
+			t.Fatalf("expected control/bidi rejection for %q", bad)
+		}
+	}
+}
+
+func TestHTTPIdempotencyKeepAliveAndErrorHalting(t *testing.T) {
+	var calls atomic.Int32
+	var gotIdem, gotFilename string
+	largeJSON := `{"ok":true,"pad":"` + strings.Repeat("x", 16*1024) + `"}`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		_, _ = io.ReadAll(r.Body)
+		gotIdem = r.Header.Get("Idempotency-Key")
+		gotFilename = r.Header.Get("X-SFTP-Filename")
+		w.Header().Set("Content-Type", "application/json")
+		if n == 2 {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"bad key"}`))
+			return
+		}
+		if n == 3 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(largeJSON))
+	}))
+	defer srv.Close()
+
+	cfg := Config{DestURL: srv.URL, APIKey: "k_test"}
+	client := buildHardenedHTTPClient(srv.Client())
+	if err := postFileOverHTTPS(context.Background(), client, cfg, "rechnung-märz.xml", "/out/rechnung-märz.xml", "deadbeef", []byte("body")); err != nil {
+		t.Fatalf("expected 200 OK with >4KiB drain, got %v", err)
+	}
+	if gotIdem != "deadbeef" || gotFilename != "rechnung-m%C3%A4rz.xml" {
+		t.Fatalf("unexpected headers: idem=%q filename=%q", gotIdem, gotFilename)
+	}
+
+	if err := postFileOverHTTPS(context.Background(), client, cfg, "a.xml", "/out/a.xml", "abc", []byte("body")); !errors.Is(err, ErrAuthRejected) {
+		t.Fatalf("expected ErrAuthRejected on 401, got %v", err)
+	}
+
+	err429 := postFileOverHTTPS(context.Background(), client, cfg, "b.xml", "/out/b.xml", "def", []byte("body"))
+	if !errors.Is(err429, ErrRateLimited) {
+		t.Fatalf("expected ErrRateLimited on 429, got %v", err429)
+	}
+	var hErr *httpStatusError
+	if !errors.As(err429, &hErr) || hErr.retryAfter != time.Second {
+		t.Fatalf("expected retryAfter=1s on 429, got %+v", err429)
+	}
+}

@@ -1,6 +1,6 @@
 module github.com/dnoe/sftpbridge
 
-go 1.25.0
+go 1.24.0
 
 require (
 	github.com/pkg/sftp v1.13.7

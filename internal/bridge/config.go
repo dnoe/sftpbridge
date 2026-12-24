@@ -36,6 +36,8 @@ var (
 	ErrInvalidPacket    = errors.New("malformed or oversized SFTP packet")
 	ErrRedirectBlocked  = errors.New("HTTP redirect blocked to protect credentials and payload")
 	ErrWatermarkLocked  = errors.New("watermark file is locked by another sftpbridge process")
+	ErrAuthRejected     = errors.New("destination rejected authentication or billing")
+	ErrRateLimited      = errors.New("destination rate-limited upload")
 )
 
 // Config controls an sftpbridge polling and HTTPS forwarding worker.
@@ -222,10 +224,13 @@ func isLoopbackHost(host string) bool {
 
 func hasControlOrBidi(s string) bool {
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f || r == '\\' {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == '\\' {
 			return true
 		}
-		if (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) || r == 0x200e || r == 0x200f {
+		if r == 0x061c || r == 0x200e || r == 0x200f || r == 0x2028 || r == 0x2029 {
+			return true
+		}
+		if (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) {
 			return true
 		}
 	}
