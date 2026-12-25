@@ -3,8 +3,11 @@ package bridge
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -96,6 +99,39 @@ func orderedHostKeyAlgos(knownHostsPath, host string, port int, allowLegacySHA1R
 	return out
 }
 
+func matchKnownHostToken(pattern string, targets []string) bool {
+	p := strings.TrimSpace(pattern)
+	if strings.HasPrefix(p, "|1|") {
+		parts := strings.Split(p, "|")
+		if len(parts) != 4 {
+			return false
+		}
+		salt, err := base64.StdEncoding.DecodeString(parts[2])
+		if err != nil {
+			return false
+		}
+		wantMAC, err := base64.StdEncoding.DecodeString(parts[3])
+		if err != nil {
+			return false
+		}
+		for _, t := range targets {
+			mac := hmac.New(sha1.New, salt)
+			mac.Write([]byte(t))
+			if hmac.Equal(mac.Sum(nil), wantMAC) {
+				return true
+			}
+		}
+		return false
+	}
+	norm := strings.ToLower(p)
+	for _, t := range targets {
+		if norm == t || norm == "["+t+"]" {
+			return true
+		}
+	}
+	return false
+}
+
 func detectPinnedKeyAlgos(knownHostsPath, host string, port int, allowLegacySHA1RSA bool) []string {
 	f, err := os.Open(knownHostsPath)
 	if err != nil {
@@ -125,14 +161,8 @@ func detectPinnedKeyAlgos(knownHostsPath, host string, port int, allowLegacySHA1
 		rest = next
 		hit := false
 		for _, h := range hosts {
-			norm := strings.ToLower(strings.TrimSpace(h))
-			for _, t := range targets {
-				if norm == t || norm == "["+t+"]" {
-					hit = true
-					break
-				}
-			}
-			if hit {
+			if matchKnownHostToken(h, targets) {
+				hit = true
 				break
 			}
 		}
@@ -403,8 +433,9 @@ func RunOnce(ctx context.Context, cfg Config, httpClient *http.Client, nowFn fun
 			return sum, ctx.Err()
 		}
 
-		payload, mtimeUnix, alreadyDone, readErr := sess.readFileBounded(ctx, cand, cfg.MaxFileBytes, wm)
-		if alreadyDone {
+		minAgeSec := int64(cfg.MinFileAge / time.Second)
+		payload, mtimeUnix, skipFile, readErr := sess.readFileBounded(ctx, cand, cfg.MaxFileBytes, minAgeSec, now.Unix(), wm)
+		if skipFile {
 			sum.Skipped++
 			continue
 		}
@@ -511,13 +542,18 @@ func buildAuthMethods(cfg Config) ([]ssh.AuthMethod, error) {
 	return methods, nil
 }
 
+func scopedIdempotencyKey(remotePath, shaHex string) string {
+	sum := sha256.Sum256([]byte(remotePath + "\x00" + shaHex))
+	return hex.EncodeToString(sum[:])
+}
+
 func postFileOverHTTPS(ctx context.Context, client *http.Client, cfg Config, filename, remotePath, shaHex string, payload []byte) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.DestURL, bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set("Idempotency-Key", shaHex)
+	req.Header.Set("Idempotency-Key", scopedIdempotencyKey(remotePath, shaHex))
 	req.Header.Set("X-SFTP-Filename", asciiHeaderValue(filename))
 	req.Header.Set("X-SFTP-Remote-Path", asciiHeaderValue(remotePath))
 	req.Header.Set("X-SFTP-SHA256", shaHex)

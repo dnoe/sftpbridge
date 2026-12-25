@@ -506,8 +506,9 @@ func TestHTTPIdempotencyKeepAliveAndErrorHalting(t *testing.T) {
 	if err := postFileOverHTTPS(context.Background(), client, cfg, "rechnung-märz.xml", "/out/rechnung-märz.xml", "deadbeef", []byte("body")); err != nil {
 		t.Fatalf("expected 200 OK with >4KiB drain, got %v", err)
 	}
-	if gotIdem != "deadbeef" || gotFilename != "rechnung-m%C3%A4rz.xml" {
-		t.Fatalf("unexpected headers: idem=%q filename=%q", gotIdem, gotFilename)
+	wantIdem := scopedIdempotencyKey("/out/rechnung-märz.xml", "deadbeef")
+	if gotIdem != wantIdem || gotFilename != "rechnung-m%C3%A4rz.xml" {
+		t.Fatalf("unexpected headers: idem=%q (want %q) filename=%q", gotIdem, wantIdem, gotFilename)
 	}
 
 	if err := postFileOverHTTPS(context.Background(), client, cfg, "a.xml", "/out/a.xml", "abc", []byte("body")); !errors.Is(err, ErrAuthRejected) {
@@ -521,5 +522,32 @@ func TestHTTPIdempotencyKeepAliveAndErrorHalting(t *testing.T) {
 	var hErr *httpStatusError
 	if !errors.As(err429, &hErr) || hErr.retryAfter != time.Second {
 		t.Fatalf("expected retryAfter=1s on 429, got %+v", err429)
+	}
+}
+
+func TestHashedKnownHostsDetectionAndPathScopedIdempotency(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := ssh.NewPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hashedHost := knownhosts.HashHostname("sftp.bank.example")
+	line := knownhosts.Line([]string{hashedHost}, pub)
+	khPath := filepath.Join(t.TempDir(), "known_hosts")
+	if err := os.WriteFile(khPath, []byte(line+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	algos := detectPinnedKeyAlgos(khPath, "sftp.bank.example", 22, false)
+	if len(algos) != 2 || algos[0] != ssh.KeyAlgoRSASHA256 || algos[1] != ssh.KeyAlgoRSASHA512 {
+		t.Fatalf("expected [rsa-sha2-256 rsa-sha2-512] from hashed known_hosts, got %v", algos)
+	}
+
+	k1 := scopedIdempotencyKey("/out/a.xml", "deadbeef")
+	k2 := scopedIdempotencyKey("/out/b.xml", "deadbeef")
+	if k1 == k2 || k1 == "deadbeef" {
+		t.Fatalf("expected distinct path-scoped idempotency keys, got k1=%q k2=%q", k1, k2)
 	}
 }

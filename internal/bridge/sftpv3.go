@@ -55,7 +55,10 @@ const (
 	sIfreg          = 0o100000
 )
 
-var errAlreadyWatermarked = errors.New("already watermarked")
+var (
+	errAlreadyWatermarked = errors.New("already watermarked")
+	errTooYoung           = errors.New("file younger than min_file_age")
+)
 
 type sftpAttrs struct {
 	hasSize bool
@@ -524,6 +527,8 @@ func (s *sftpSession) readFileBounded(
 	ctx context.Context,
 	cand candidateFile,
 	maxBytes int64,
+	minAgeSec int64,
+	nowUnix int64,
 	wm *WatermarkStore,
 ) ([]byte, int64, bool, error) {
 	xferCtx, cancel := context.WithTimeout(ctx, FileTransferTimeout)
@@ -579,6 +584,9 @@ func (s *sftpSession) readFileBounded(
 	mtimeUnix := cand.mtimeUnix
 	if pre.hasTime {
 		mtimeUnix = int64(pre.mtime)
+	}
+	if minAgeSec > 0 && pre.hasTime && nowUnix > 0 && nowUnix-mtimeUnix < minAgeSec {
+		return nil, mtimeUnix, true, errTooYoung
 	}
 	if pre.hasSize && pre.hasTime && wm.Matches(cand.remotePath, int64(pre.size), mtimeUnix) {
 		return nil, mtimeUnix, true, errAlreadyWatermarked
