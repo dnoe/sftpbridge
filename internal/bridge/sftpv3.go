@@ -491,23 +491,22 @@ func (s *sftpSession) streamListCandidates(
 			}
 			res.seenPaths[fullPath] = struct{}{}
 
-			// Match watermark only when READDIR reported a trustworthy non-zero size
-			// (some gateways omit ATTR_SIZE or emit 0 in SSH_FXP_NAME; those are verified
-			// via SSH_FXP_FSTAT after Open).
-			if attrs.hasSize && attrs.size > 0 && wm.Matches(fullPath, int64(attrs.size), mtime) {
+			// Match watermark only when READDIR reported both size (>0) and mtime;
+			// entries omitting either are verified via SSH_FXP_FSTAT after Open.
+			if attrs.hasSize && attrs.hasTime && attrs.size > 0 && wm.Matches(fullPath, int64(attrs.size), mtime) {
 				res.skipped++
 				continue
 			}
-			if len(res.candidates) < cfg.MaxFilesPerPoll {
-				res.candidates = append(res.candidates, candidateFile{
-					remotePath: fullPath,
-					filename:   filename,
-					hasSize:    attrs.hasSize,
-					sizeBytes:  int64(attrs.size),
-					hasTime:    attrs.hasTime,
-					mtimeUnix:  mtime,
-				})
-			}
+			// Keep all valid candidates up to MaxDirEntriesPerPoll so sorting and FSTAT
+			// watermark filtering happen BEFORE MaxFilesPerPoll caps transferred files.
+			res.candidates = append(res.candidates, candidateFile{
+				remotePath: fullPath,
+				filename:   filename,
+				hasSize:    attrs.hasSize,
+				sizeBytes:  int64(attrs.size),
+				hasTime:    attrs.hasTime,
+				mtimeUnix:  mtime,
+			})
 		}
 		if res.listed >= MaxDirEntriesPerPoll {
 			res.truncated = true
@@ -596,17 +595,27 @@ func (s *sftpSession) readFileBounded(
 	if pre.hasSize && pre.size > 0 && pre.size <= uint64(maxBytes) && pre.size <= 1<<20 {
 		data = make([]byte, 0, int(pre.size))
 	}
-	started := time.Now()
+	winStart := time.Now()
+	var winStartOffset int64
 	var offset int64
 	for {
 		if err := xferCtx.Err(); err != nil {
 			return nil, 0, false, err
 		}
-		if elapsed := time.Since(started); elapsed > StallGracePeriod {
+		if elapsed := time.Since(winStart); elapsed >= StallGracePeriod {
 			ms := elapsed.Milliseconds()
-			if ms > 0 && (offset*1000)/ms < MinTransferBytesPerS {
+			if ms > 0 && ((offset-winStartOffset)*1000)/ms < MinTransferBytesPerS {
 				return nil, 0, false, ErrTransferStalled
 			}
+			winStart = time.Now()
+			winStartOffset = offset
+		}
+		readDL := time.Now().Add(StallGracePeriod + time.Second)
+		if dl, ok := xferCtx.Deadline(); ok && dl.Before(readDL) {
+			readDL = dl
+		}
+		if s.conn != nil {
+			_ = s.conn.SetDeadline(readDL)
 		}
 
 		readReqID := s.allocID()
@@ -621,11 +630,17 @@ func (s *sftpSession) readFileBounded(
 		binary.BigEndian.PutUint32(u32[:], ReadChunkSize)
 		rp = append(rp, u32[:]...)
 		if err := s.writePacket(rp); err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() && time.Since(winStart) >= StallGracePeriod {
+				return nil, 0, false, ErrTransferStalled
+			}
 			return nil, 0, false, err
 		}
 
 		rtyp, rbody, err := s.readPacket()
 		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() && time.Since(winStart) >= StallGracePeriod {
+				return nil, 0, false, ErrTransferStalled
+			}
 			return nil, 0, false, err
 		}
 		if len(rbody) < 4 || binary.BigEndian.Uint32(rbody[:4]) != readReqID {
@@ -654,6 +669,9 @@ func (s *sftpSession) readFileBounded(
 		data = append(data, chunk...)
 		offset += int64(len(chunk))
 	}
+
+	// Restore overall transfer deadline for post-read FSTAT.
+	s.setDeadline(xferCtx, FileTransferTimeout)
 
 	// Post-read FSTAT TOCTOU verification on the still-open handle.
 	post, err := s.fstatHandle(handle)

@@ -148,25 +148,38 @@ func detectPinnedKeyAlgos(knownHostsPath, host string, port int, allowLegacySHA1
 	}
 
 	addrNoPort := NormalizeHost(host)
-	addrWithPort := net.JoinHostPort(addrNoPort, strconv.Itoa(port))
-	targets := []string{addrNoPort, addrWithPort}
+	addrNormalized := knownhosts.Normalize(net.JoinHostPort(addrNoPort, strconv.Itoa(port)))
+	targets := []string{addrNormalized}
+	if port == 22 && addrNormalized != addrNoPort {
+		targets = append(targets, addrNoPort)
+	}
 
 	var matched []string
 	rest := raw
 	for len(rest) > 0 {
-		_, hosts, pubKey, _, next, err := ssh.ParseKnownHosts(rest)
+		marker, hosts, pubKey, _, next, err := ssh.ParseKnownHosts(rest)
 		if err != nil {
 			break
 		}
 		rest = next
+		// Never match @revoked or @cert-authority marker lines when pinning host key algorithms.
+		if marker != "" {
+			continue
+		}
 		hit := false
+		negated := false
 		for _, h := range hosts {
+			if strings.HasPrefix(strings.TrimSpace(h), "!") {
+				if matchKnownHostToken(strings.TrimPrefix(strings.TrimSpace(h), "!"), targets) {
+					negated = true
+				}
+				continue
+			}
 			if matchKnownHostToken(h, targets) {
 				hit = true
-				break
 			}
 		}
-		if !hit || pubKey == nil {
+		if negated || !hit || pubKey == nil {
 			continue
 		}
 		switch pubKey.Type() {
@@ -428,7 +441,11 @@ func RunOnce(ctx context.Context, cfg Config, httpClient *http.Client, nowFn fun
 		Skipped: listRes.skipped,
 	}
 
+	transferred := 0
 	for _, cand := range listRes.candidates {
+		if cfg.MaxFilesPerPoll > 0 && transferred >= cfg.MaxFilesPerPoll {
+			break
+		}
 		if ctx.Err() != nil {
 			return sum, ctx.Err()
 		}
@@ -441,9 +458,11 @@ func RunOnce(ctx context.Context, cfg Config, httpClient *http.Client, nowFn fun
 		}
 		if readErr != nil {
 			sum.Errors++
+			transferred++
 			fmt.Fprintf(os.Stderr, "sftpbridge: read_error file=%q err=%v\n", cand.filename, readErr)
 			continue
 		}
+		transferred++
 		digest := sha256.Sum256(payload)
 		shaHex := hex.EncodeToString(digest[:])
 
@@ -578,6 +597,10 @@ func postFileOverHTTPS(ctx context.Context, client *http.Client, cfg Config, fil
 			retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
 			sentinel:   ErrRateLimited,
 		}
+	}
+	// 409 Conflict indicates an idempotent duplicate on Idempotency-Key retry; treat as delivered.
+	if resp.StatusCode == http.StatusConflict {
+		return nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &httpStatusError{statusCode: resp.StatusCode}

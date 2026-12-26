@@ -10,7 +10,10 @@ import (
 )
 
 // DefaultWatermarkMaxAge bounds how long unseen/deleted watermark entries are retained.
-const DefaultWatermarkMaxAge = 90 * 24 * time.Hour
+const (
+	DefaultWatermarkMaxAge = 90 * 24 * time.Hour
+	MaxWatermarkFileBytes  = 32 << 20
+)
 
 // WatermarkEntry tracks one uploaded remote file so restarts do not re-bill or re-ingest.
 type WatermarkEntry struct {
@@ -88,6 +91,13 @@ func AcquireWatermarkLock(filePath string) (string, func(), error) {
 	_ = os.Remove(probeName)
 
 	lockPath := resolved + ".lock"
+	if linfo, lerr := os.Lstat(lockPath); lerr == nil {
+		if !linfo.Mode().IsRegular() {
+			return "", nil, fmt.Errorf("watermark lock %s must be a regular file (symlinks rejected)", lockPath)
+		}
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return "", nil, fmt.Errorf("stat watermark lock %s: %w", lockPath, lerr)
+	}
 	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return "", nil, fmt.Errorf("open watermark lock %s: %w", lockPath, err)
@@ -103,13 +113,13 @@ func AcquireWatermarkLock(filePath string) (string, func(), error) {
 	return resolved, unlock, nil
 }
 
-// LoadWatermarks reads the watermark file if present, or initializes an empty store.
+// LoadWatermarks reads the watermark file if present (bounded, no symlinks), or initializes an empty store.
 func LoadWatermarks(filePath string) (*WatermarkStore, error) {
 	ws := &WatermarkStore{
 		path:    filePath,
 		Entries: map[string]WatermarkEntry{},
 	}
-	raw, err := os.ReadFile(filePath)
+	raw, err := ReadBoundedRegularFile(filePath, MaxWatermarkFileBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return ws, nil

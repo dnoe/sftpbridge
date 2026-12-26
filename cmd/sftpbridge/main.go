@@ -24,6 +24,7 @@ func main() {
 	var once bool
 	var daemon bool
 	var showVersion bool
+	var passTimeout time.Duration
 
 	flag.StringVar(&cfg.Host, "host", "", "Remote SFTP server hostname or IP")
 	flag.IntVar(&cfg.Port, "port", bridge.DefaultPort, "Remote SFTP server TCP port")
@@ -38,6 +39,7 @@ func main() {
 	flag.IntVar(&cfg.MaxFilesPerPoll, "max-files-per-poll", bridge.DefaultMaxFilesPerPoll, "Maximum directory entries evaluated per poll")
 	flag.DurationVar(&cfg.MinFileAge, "min-file-age", bridge.DefaultMinFileAge, "Minimum file modification age before polling")
 	flag.DurationVar(&cfg.PollInterval, "interval", bridge.DefaultPollInterval, "Poll interval in --daemon mode")
+	flag.DurationVar(&passTimeout, "timeout", 2*time.Minute, "Maximum duration for a single poll pass")
 	flag.BoolVar(&cfg.DeleteAfterPull, "delete-after-pull", false, "Remove remote file after confirmed 2xx HTTPS delivery")
 	flag.BoolVar(&cfg.AllowHTTPLocalhost, "allow-http-localhost", false, "Allow plain HTTP only for loopback test targets")
 	flag.BoolVar(&cfg.AllowLegacySHA1RSA, "allow-legacy-sha1-rsa", false, "Allow legacy ssh-rsa SHA-1 SSH algorithms when required by old servers")
@@ -91,12 +93,16 @@ func main() {
 		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
 		os.Exit(2)
 	}
+	if passTimeout <= 0 {
+		fmt.Fprintf(os.Stderr, "config error: --timeout must be positive\n")
+		os.Exit(2)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	runPass := func() error {
-		passCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		passCtx, cancel := context.WithTimeout(ctx, passTimeout)
 		defer cancel()
 		res, err := bridge.RunOnce(passCtx, cfg, nil, time.Now)
 		if err != nil {
